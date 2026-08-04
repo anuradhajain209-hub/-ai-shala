@@ -1,0 +1,586 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Creates full scaffold for backend, frontend, infra, CI and README.
+# Usage: chmod +x generate_scaffold.sh && ./generate_scaffold.sh
+
+ROOT_DIR="$(pwd)"
+echo "Scaffolding project in $ROOT_DIR"
+
+# directories
+mkdir -p backend/app/api backend/app/core backend/app/db backend/app/models backend/app/schemas backend/app/services backend/app && \
+mkdir -p frontend/src frontend/src/pages frontend/src/api .github/workflows infra
+
+# backend __init__ files
+cat > backend/app/__init__.py <<'EOF'
+# package marker
+EOF
+
+cat > backend/app/api/__init__.py <<'EOF'
+# package marker
+EOF
+
+cat > backend/app/models/__init__.py <<'EOF'
+# package marker
+EOF
+
+cat > backend/app/schemas/__init__.py <<'EOF'
+# package marker
+EOF
+
+cat > backend/app/core/__init__.py <<'EOF'
+# package marker
+EOF
+
+cat > backend/app/db/__init__.py <<'EOF'
+# package marker
+EOF
+
+# README
+cat > README.md <<'EOF'
+# AI Shala (scaffold)
+
+Stack:
+- Backend: FastAPI, SQLModel/Postgres, Alembic
+- Frontend: React + Vite + TypeScript
+- Dockerized + docker-compose
+- CI: GitHub Actions
+
+See `.env.example` for required env vars.
+
+To run locally:
+1. Copy `.env.example` → `.env` and fill values.
+2. docker-compose up --build
+3. Backend: http://localhost:8000/docs
+4. Frontend: http://localhost:3000
+EOF
+
+# .env.example
+cat > .env.example <<'EOF'
+# Postgres
+POSTGRES_USER=postgres
+POSTGRES_PASSWORD=postgres
+POSTGRES_DB=ai_shala
+POSTGRES_HOST=db
+POSTGRES_PORT=5432
+DATABASE_URL=postgresql+psycopg2://postgres:postgres@db:5432/ai_shala
+
+# FastAPI
+SECRET_KEY=change-me
+ACCESS_TOKEN_EXPIRE_MINUTES=60
+
+# OpenAI
+OPENAI_API_KEY=
+
+# Frontend
+VITE_API_BASE_URL=http://localhost:8000/api
+EOF
+
+# docker-compose.yml
+cat > docker-compose.yml <<'EOF'
+version: "3.8"
+services:
+  db:
+    image: postgres:15
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-ai_shala}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  backend:
+    build:
+      context: ./backend
+    volumes:
+      - ./backend:/app
+    env_file:
+      - .env
+    depends_on:
+      - db
+    ports:
+      - "8000:8000"
+
+  frontend:
+    build:
+      context: ./frontend
+    volumes:
+      - ./frontend:/app
+    env_file:
+      - .env
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+
+volumes:
+  db-data:
+EOF
+
+# backend Dockerfile
+cat > backend/Dockerfile <<'EOF'
+FROM python:3.11-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+EOF
+
+# backend requirements
+cat > backend/requirements.txt <<'EOF'
+fastapi==0.100.0
+uvicorn[standard]==0.22.0
+sqlmodel==0.0.8
+psycopg2-binary==2.9.7
+python-dotenv==1.0.0
+passlib[bcrypt]==1.7.4
+python-jose==3.3.0
+httpx==0.24.0
+openai==1.0.0
+alembic==1.11.1
+EOF
+
+# backend core config
+cat > backend/app/core/config.py <<'EOF'
+from pydantic import BaseSettings
+
+class Settings(BaseSettings):
+    DATABASE_URL: str
+    SECRET_KEY: str
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
+    OPENAI_API_KEY: str | None = None
+    class Config:
+        env_file = "../.env"
+
+settings = Settings()
+EOF
+
+# backend db session
+cat > backend/app/db/session.py <<'EOF'
+from sqlmodel import SQLModel, create_engine, Session
+from app.core.config import settings
+
+engine = create_engine(settings.DATABASE_URL, echo=False)
+
+def init_db():
+    SQLModel.metadata.create_all(engine)
+
+def get_session():
+    with Session(engine) as session:
+        yield session
+EOF
+
+# backend models
+cat > backend/app/models/user.py <<'EOF'
+from typing import Optional
+from sqlmodel import SQLModel, Field
+from datetime import datetime
+
+class User(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    email: str = Field(index=True, nullable=False, unique=True)
+    hashed_password: str
+    full_name: Optional[str] = None
+    is_active: bool = True
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+EOF
+
+cat > backend/app/models/course.py <<'EOF'
+from typing import Optional
+from sqlmodel import SQLModel, Field
+from datetime import datetime
+
+class Course(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    title: str
+    description: str | None = None
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+EOF
+
+# backend schemas
+cat > backend/app/schemas/user.py <<'EOF'
+from pydantic import BaseModel, EmailStr
+
+class UserCreate(BaseModel):
+    email: EmailStr
+    password: str
+    full_name: str | None = None
+
+class UserRead(BaseModel):
+    id: int
+    email: EmailStr
+    full_name: str | None
+EOF
+
+cat > backend/app/schemas/course.py <<'EOF'
+from pydantic import BaseModel
+
+class CourseCreate(BaseModel):
+    title: str
+    description: str | None = None
+
+class CourseRead(BaseModel):
+    id: int
+    title: str
+    description: str | None
+EOF
+
+# backend api auth
+cat > backend/app/api/auth.py <<'EOF'
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlmodel import select
+from passlib.context import CryptContext
+from datetime import timedelta, datetime
+from jose import jwt
+from app.core.config import settings
+from app.db.session import get_session
+from app.models.user import User
+from app.schemas.user import UserCreate, UserRead
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+router = APIRouter(prefix="/auth", tags=["auth"])
+
+SECRET_KEY = settings.SECRET_KEY
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = settings.ACCESS_TOKEN_EXPIRE_MINUTES
+
+def verify_password(plain, hashed):
+    return pwd_context.verify(plain, hashed)
+
+def get_password_hash(password):
+    return pwd_context.hash(password)
+
+@router.post("/register", response_model=UserRead)
+def register(payload: UserCreate, session=Depends(get_session)):
+    statement = select(User).where(User.email == payload.email)
+    user = session.exec(statement).first()
+    if user:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    user = User(email=payload.email, hashed_password=get_password_hash(payload.password), full_name=payload.full_name)
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+    return user
+
+@router.post("/token")
+def login(form_data: UserCreate, session=Depends(get_session)):
+    statement = select(User).where(User.email == form_data.email)
+    user = session.exec(statement).first()
+    if not user or not verify_password(form_data.password, user.hashed_password):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+    to_encode = {"sub": str(user.id), "exp": datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)}
+    token = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    return {"access_token": token, "token_type": "bearer"}
+EOF
+
+# backend api courses
+cat > backend/app/api/courses.py <<'EOF'
+from fastapi import APIRouter, Depends
+from sqlmodel import select
+from app.db.session import get_session
+from app.models.course import Course
+from app.schemas.course import CourseCreate, CourseRead
+
+router = APIRouter(prefix="/courses", tags=["courses"])
+
+@router.post("/", response_model=CourseRead)
+def create_course(payload: CourseCreate, session=Depends(get_session)):
+    course = Course(title=payload.title, description=payload.description)
+    session.add(course)
+    session.commit()
+    session.refresh(course)
+    return course
+
+@router.get("/", response_model=list[CourseRead])
+def list_courses(session=Depends(get_session)):
+    statement = select(Course)
+    return session.exec(statement).all()
+EOF
+
+# AI service
+cat > backend/app/services/ai_service.py <<'EOF'
+import openai
+from app.core.config import settings
+
+openai.api_key = settings.OPENAI_API_KEY
+
+class AIService:
+    @staticmethod
+    def summarize(text: str) -> str:
+        if not settings.OPENAI_API_KEY:
+            return "OpenAI key not configured."
+        resp = openai.ChatCompletion.create(
+            model="gpt-4o-mini",
+            messages=[{"role":"user","content": f"Summarize: {text}"}],
+            max_tokens=300
+        )
+        return resp.choices[0].message["content"].strip()
+EOF
+
+# main
+cat > backend/app/main.py <<'EOF'
+from fastapi import FastAPI
+from app.db.session import init_db
+from app.api import auth, courses
+from fastapi.middleware.cors import CORSMiddleware
+
+app = FastAPI(title="AI Shala API")
+
+app.include_router(auth.router, prefix="/api")
+app.include_router(courses.router, prefix="/api")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+@app.on_event("startup")
+def on_startup():
+    init_db()
+EOF
+
+# alembic.ini placeholder
+cat > backend/alembic.ini <<'EOF'
+# Alembic config placeholder. Run `alembic init alembic` locally and configure.
+EOF
+
+# frontend package.json
+cat > frontend/package.json <<'EOF'
+{
+  "name": "ai-shala-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "axios": "^1.4.0",
+    "react-router-dom": "^6.14.1"
+  },
+  "devDependencies": {
+    "vite": "^5.2.0",
+    "@vitejs/plugin-react": "^4.0.0",
+    "typescript": "^5.5.0"
+  }
+}
+EOF
+
+# frontend vite config
+cat > frontend/vite.config.ts <<'EOF'
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+
+export default defineConfig({
+  plugins: [react()],
+  server: { port: 3000 }
+})
+EOF
+
+# frontend Dockerfile
+cat > frontend/Dockerfile <<'EOF'
+FROM node:20-alpine
+WORKDIR /app
+COPY package.json package-lock.json* ./
+RUN npm ci --silent || npm install
+COPY . .
+CMD ["npm", "run", "dev"]
+EOF
+
+# frontend index.html
+cat > frontend/index.html <<'EOF'
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <title>AI Shala</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+EOF
+
+# frontend tsconfig
+cat > frontend/tsconfig.json <<'EOF'
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "useDefineForClassFields": true,
+    "lib": ["ESNext", "DOM"],
+    "jsx": "react-jsx",
+    "module": "ESNext",
+    "moduleResolution": "Node",
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": ["src"]
+}
+EOF
+
+# frontend api client
+cat > frontend/src/api/client.ts <<'EOF'
+import axios from "axios";
+
+const api = axios.create({
+  baseURL: import.meta.env.VITE_API_BASE_URL || "http://localhost:8000/api",
+  withCredentials: true,
+});
+
+export default api;
+EOF
+
+# frontend main.tsx
+cat > frontend/src/main.tsx <<'EOF'
+import React from "react";
+import { createRoot } from "react-dom/client";
+import { BrowserRouter, Routes, Route } from "react-router-dom";
+import App from "./App";
+import Login from "./pages/Login";
+import Dashboard from "./pages/Dashboard";
+
+createRoot(document.getElementById("root")!).render(
+  <React.StrictMode>
+    <BrowserRouter>
+      <Routes>
+        <Route path="/" element={<App />}>
+          <Route index element={<Login />} />
+          <Route path="dashboard" element={<Dashboard />} />
+        </Route>
+      </Routes>
+    </BrowserRouter>
+  </React.StrictMode>
+);
+EOF
+
+# frontend App.tsx
+cat > frontend/src/App.tsx <<'EOF'
+import { Outlet } from "react-router-dom";
+
+export default function App() {
+  return (
+    <div>
+      <header><h1>AI Shala</h1></header>
+      <main><Outlet /></main>
+    </div>
+  );
+}
+EOF
+
+# frontend pages
+cat > frontend/src/pages/Login.tsx <<'EOF'
+import React, { useState } from "react";
+import api from "../api/client";
+import { useNavigate } from "react-router-dom";
+
+export default function Login() {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const nav = useNavigate();
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      const res = await api.post("/auth/token", { email, password });
+      localStorage.setItem("token", res.data.access_token);
+      nav("/dashboard");
+    } catch (err) {
+      alert("Login failed");
+    }
+  }
+
+  return (
+    <form onSubmit={submit}>
+      <h2>Login / Register</h2>
+      <input placeholder="email" value={email} onChange={e=>setEmail(e.target.value)} />
+      <input placeholder="password" type="password" value={password} onChange={e=>setPassword(e.target.value)} />
+      <button type="submit">Sign in</button>
+    </form>
+  );
+}
+EOF
+
+cat > frontend/src/pages/Dashboard.tsx <<'EOF'
+import React, { useEffect, useState } from "react";
+import api from "../api/client";
+
+export default function Dashboard() {
+  const [courses, setCourses] = useState<any[]>([]);
+
+  useEffect(() => {
+    api.get("/courses").then(r => setCourses(r.data)).catch(()=>{});
+  }, []);
+
+  return (
+    <div>
+      <h2>Dashboard</h2>
+      <ul>{courses.map(c => <li key={c.id}>{c.title}</li>)}</ul>
+    </div>
+  );
+}
+EOF
+
+# GitHub Actions CI
+cat > .github/workflows/ci.yml <<'EOF'
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with: python-version: "3.11"
+      - name: Install deps
+        run: |
+          cd backend
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Lint
+        run: echo "Add linting commands"
+EOF
+
+echo "Scaffold files created."
+
+cat <<'EOF'
+
+Next steps:
+1. Copy `.env.example` to `.env` and fill values:
+   cp .env.example .env
+
+2. (Optional) Install frontend deps before starting (on host):
+   cd frontend
+   npm install
+
+3. Build and run with Docker Compose:
+   docker-compose up --build
+
+4. Backend docs: http://localhost:8000/docs
+   Frontend: http://localhost:3000
+
+EOF
+
+exit 0
+chmod +x generate_scaffold.sh
+./generate_scaffold.sh
